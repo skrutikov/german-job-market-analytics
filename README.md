@@ -30,6 +30,12 @@ The data pipeline retrieves advertisements from the Bundesagentur für Arbeit, s
 
 FastAPI provides the application API, which is consumed by the Dash frontend. Nginx is the browser-facing application gateway: `/` is proxied to Dash and `/api/` to FastAPI, so the backend and frontend containers do not publish their ports directly to the host. The recurring ETL workflow is orchestrated by Airflow. Prometheus collects application and ETL metrics, which are visualised in Grafana.
 
+### Docker Compose deployment
+
+![Docker Compose deployment architecture](docs/images/docker-deployment.png)
+
+The diagram shows the container topology, internal service ports, Nginx request routing, Airflow's scheduled ETL workflow, and the flow of metrics between the application and the monitoring services. For the Kubernetes-based deployment, see the [deployment guide](deployment/README.md).
+
 ## Technology Stack
 
 | Area | Technology |
