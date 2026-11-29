@@ -1,475 +1,399 @@
-# Proxmox deployment
+# Deployment
 
-**Example VM configuration:** ID `100`, Ubuntu 24.04, IP `10.10.10.20/24`, 4 vCPUs, 16 GiB (16384 MiB) RAM, 30 GiB disk. The defaults are declared in `deployment/terraform/variables.tf` and must be available and authorized on the target host before provisioning.
+The deployment architecture extends the Docker-based German Job Market Analytics application available at the [`data-engineering-final` tag](https://github.com/skrutikov/german-job-market-analytics/tree/data-engineering-final). The application and its ETL pipeline run on Kubernetes, with automated infrastructure provisioning, GitOps-based delivery, monitoring and disaster recovery.
 
-This guide explains how to provision an Ubuntu virtual machine on Proxmox VE using **Terraform** and configure a single-node **k3s** cluster using **Ansible**.
+This guide covers the architecture, operator-facing deployment and maintenance procedures, and the limitations of the current single-node implementation.
 
-![Infrastructure deployment architecture](../docs/images/proxmox-deployment.png)
+- [1. Architecture](#1-architecture)
+- [2. Deployment and operations](#2-deployment-and-operations)
+- [3. Limitations and future improvements](#3-limitations-and-future-improvements)
 
-Run Terraform and Ansible from the **local machine**, using a Linux-compatible command-line environment with this repository checked out. The Proxmox host acts as an SSH jump server, and the Ubuntu VM is the Ansible target.
+## 1. Architecture
 
+### 1.1 Infrastructure provisioning and Kubernetes deployment
 
-## Backup and restore commands
+![Proxmox deployment architecture](../docs/images/proxmox-deployment.png)
 
-Run these commands from the repository root on the **operator workstation** (not inside the VM):
+The application runs on a single-node k3s cluster hosted in an Ubuntu virtual machine on Proxmox VE. Terraform manages the virtual infrastructure, cloud-init performs the initial operating system configuration, and Ansible configures Kubernetes.
 
-- `bash deployment/scripts/create_backup.sh 103 dev` creates a verified, encrypted backup of the `dev` namespace on VM 103, obtaining its SSH address and key from workspace `vm-103`. Use `prod` for a VM with the production namespace deployed. The existing `create_backup.sh prod k3s-vm` SSH-alias form remains supported. Backups require the configured age identity and approval for a short maintenance interruption.
-- `bash deployment/scripts/restore_backup.sh 104 29 prod` checks the Proxmox VM ACL with an operator confirmation, provisions only the VM and k3s via `deploy.sh --infra-only`, then restores the latest verified production backup. It preserves the empty production namespace until restored data and workloads are ready. The permission check requires `VM.Allocate` and `VM.Config.*`, **not merely nonempty output**; the script requires `YES` before provisioning and `RESTORE 104` before data restoration. The older `restore_backup.sh 104 [BACKUP_DIR]` syntax still works for an existing recovery VM.
+#### Automated provisioning
 
-**Backing up and restoring are not symmetric:** backup accepts either namespace on an existing VM; `restore_backup.sh` deliberately restores a verified **production** backup to a different, empty recovery VM. It does not overwrite a live production installation.
+The deployment is initiated from the operator's local workstation. The entry point is [`deployment/scripts/deploy.sh`](scripts/deploy.sh), which accepts a VM ID, the last octet of the private IPv4 address and the target environment.
 
-The `deployment/dr/` directory contains lower-level disaster-recovery helpers, including `deployment/dr/restore.sh` for individual restore stages. See the [disaster-recovery runbook](../docs/disaster-recovery.md) for prerequisites and manual recovery.
-
-## Automated, independent VM deployments
-
-From the repository root on the operator workstation:
+For example, from the repository root:
 
 ```bash
-./deployment/scripts/deploy.sh 103 27 dev
-./deployment/scripts/deploy.sh 104 28 prod
-./deployment/scripts/deploy.sh 105 29 --infra-only
-./deployment/scripts/destroy.sh 103
+./deployment/scripts/deploy.sh 103 25 prod
 ```
 
-**No `terraform.tfvars` file is required.** Common Proxmox settings are defined as defaults in
-`deployment/terraform/variables.tf` (including node, VNet, gateway, Cloud Image,
-CPU, RAM and storage). Terraform's built-in `-var` flags supply the requested
-VM ID, derived name, IP and `create_vm=true`. The first command provisions
-VM 103 at `10.10.10.27/24` under the example defaults, using the isolated
-Terraform workspace `vm-103`.
+The example targets VM 103 at `10.10.10.25/24` under the default network configuration. The VM ID and address must be available, the necessary Proxmox permissions must be in place, and the production branch must contain an approved release.
 
-The last argument is the **last IPv4 octet**, not a port. The first three octets
-come from the `vm_ipv4_cidr` Terraform default (or optional override).
-Our two-argument interface currently supports `/24` only.
+The script coordinates the following stages:
 
-To customize the shared settings for another Proxmox host **without creating
-any configuration file**, use Terraform's standard environment variables:
+1. **Terraform:** communicates with the Proxmox API over HTTPS (port 8006), authenticating with an API token and verifying the server certificate against a trusted CA. It provisions the virtual machine from a previously imported Ubuntu cloud image and attaches a cloud-init configuration drive. Each VM has a separate Terraform workspace (`vm-<ID>`), allowing deployments to be managed independently.
+2. **Cloud-init:** configures the VM's private network address, creates the designated Ubuntu account and installs the workstation's SSH public key on first boot.
+3. **Ansible:** connects to the private VM through the Proxmox host's restricted SSH jump account (port 22). Authentication uses SSH keys; the host keys of both the jump host and the target VM are verified. Ansible installs and configures k3s and creates the `dev` and `prod` namespaces.
+4. **Application bootstrap:** the deployment script installs the application in the selected namespace and bootstraps Argo CD inside the cluster. Subsequent application releases are reconciled from Git. The `--infra-only` option stops after infrastructure and Kubernetes setup, leaving application deployment to a later step, for example during disaster recovery.
+
+#### Kubernetes application architecture
+
+Kustomize combines a [shared base](kubernetes/base/) with [development](kubernetes/overlays/dev/) or [production](kubernetes/overlays/prod/) overlays.
+
+| Component | Role |
+| --- | --- |
+| Nginx and Traefik Ingress | Route incoming traffic to the application |
+| Dash frontend and FastAPI backend | User interface and API for job searches and analytics |
+| PostgreSQL | Persistent job-market data |
+| Elasticsearch | Search index derived from PostgreSQL |
+| Airflow | Orchestration and scheduling of the ETL pipeline |
+| ETL CronJob | Suspended by default; available for controlled on-demand execution |
+| Prometheus, Pushgateway, Grafana and Alertmanager | Metrics collection, visualization and alerting |
+| kube-state-metrics | Kubernetes workload-state metrics |
+
+The cluster configuration contains eleven Deployments and their Services, six Persistent Volume Claims (PVCs), an Ingress and an ETL CronJob. The k3s local-path StorageClass provides persistent storage on the VM. ConfigMaps supply non-sensitive configuration, and namespace-specific Kubernetes Secrets hold application credentials generated during bootstrap rather than committed to Git.
+
+Development and production are logically separated:
+
+| Configuration | Development | Production |
+| --- | --- | --- |
+| Namespace | `dev` | `prod` |
+| Normal GitOps branch | `main` | `production` |
+| `DEPLOYMENT_ENV` | `development` | `production` |
+| Ingress hostname | `job-market-dev.test` | `job-market.test` |
+| Release selection | Automatically published development release | Explicitly approved release |
+
+Each environment has its own Services, PVCs and credentials. Dash debugging is disabled in both environments. The deployment script can provision independent VMs for the two environments; namespace separation does not itself provide physical infrastructure isolation. During feature testing, the dev Argo CD Application can temporarily track a feature branch instead of `main`.
+
+Argo CD compares the live Kubernetes state with the desired configuration in the corresponding Git branch and synchronizes changes automatically. Automatic pruning and self-healing handle configuration drift. The six PVCs use `argocd.argoproj.io/sync-options: Prune=confirm,Delete=false`: pruning requires approval and deleting the Argo CD Application retains the claims. These annotations do not protect against privileged manual deletion or VM loss.
+
+**Operations:** [Deploying and accessing the application](#2-deployment-and-operations).
+
+### 1.2 CI/CD and GitOps
+
+![CI/CD pipeline from feature development to approved production promotion](../docs/images/ci-cd-pipeline.png)
+
+GitHub Actions performs continuous integration, builds and publishes container images, and updates the desired deployment configuration in Git. Argo CD performs continuous delivery by reconciling that configuration inside the private k3s cluster. GitHub Actions does not need direct SSH access to the VM or access to the Kubernetes API.
+
+#### Stage 1 — Push to a feature branch
+
+The [CI workflow](../.github/workflows/ci.yml) checks Python formatting with Black, runs automated tests with pytest, builds the Docker Compose images and executes HTTP smoke tests against the application services. This stage validates code without publishing a release or triggering a deployment.
+
+#### Stage 2 — Pull request to main
+
+In addition to the application CI checks, the [Kubernetes workflow](../.github/workflows/kubernetes.yml) renders both environment overlays with Kustomize and runs a [project-specific Python validator](kubernetes/validate.py).
+
+The validator checks:
+
+- Presence of the eleven expected Deployments and Services, six PVCs, Ingress and ETL CronJob.
+- Correct namespace assignment for namespaced resources.
+- Argo CD annotations protecting persistent storage against pruning and Application deletion.
+- Consistency of the full Git SHA-based release tags across the relevant project containers.
+- Environment-specific ConfigMap values, disabled Dash debugging, absence of rendered Secret manifests and the expected restricted Prometheus RBAC permissions.
+- Suspension of the Kubernetes ETL CronJob, since Airflow manages ETL scheduling.
+
+The custom checks enforce project-specific invariants in addition to manifest rendering.
+
+The [Trivy workflow](../.github/workflows/trivy.yml) scans the repository for known dependency vulnerabilities, accidentally committed secrets and infrastructure misconfigurations. It also scans the installed packages in separately built application and Airflow images. HIGH and CRITICAL findings are collected in SARIF reports; the blocking policy rejects actionable CRITICAL findings, subject to narrowly scoped, verified exceptions. Unfixed vulnerabilities and HIGH findings remain visible in reports but do not block release under the current policy. SARIF reports are retained for 14 days. The security checks are repeated before publication on `main`.
+
+One example of dependency remediation is the explicit upgrade of an affected OS package inherited from the Airflow base image in the [Airflow Dockerfile](../airflow/Dockerfile). Scanning reduces exposure to known vulnerabilities but does not establish that the system is secure.
+
+No new release is deployed during pull-request validation.
+
+#### Stage 3 — Merge into main
+
+After validation and security checks pass, the Kubernetes workflow builds and publishes two images to GitHub Container Registry (GHCR):
+
+- `ghcr.io/skrutikov/german-job-market-analytics:sha-<commit>` — application runtime.
+- `ghcr.io/skrutikov/german-job-market-analytics-airflow:sha-<commit>` — Airflow runtime, ETL DAGs and their dependencies.
+
+Both images use the full SHA of the source commit as their release tag. The workflow updates the image tags in the development Kustomize overlay and commits the resulting configuration to `main`. Argo CD detects the Git change and automatically synchronizes the `dev` namespace.
+
+The source commit used to build the images and the subsequent GitOps configuration commit are distinct revisions.
+
+#### Stage 4 — Production promotion
+
+Production does not follow `main` directly. The [promotion workflow](../.github/workflows/promote-production.yml) is manually triggered with the tested development release SHA, verification evidence and explicit confirmation. It checks the selected release and uses the GitHub `production` environment for an approval gate when required reviewers are configured.
+
+After approval, the workflow advances the separate `production` branch with the approved configuration and pins the corresponding image tags in the production overlay. The production Argo CD Application then synchronizes the `prod` namespace. The previously tested release images are promoted rather than rebuilt.
+
+This separates release creation from the decision to deploy to production. An update to development does not automatically change the production release.
+
+**Operations:** [Production promotion](#production-promotion) · [Security scanning](#security-scanning) · [Promotion runbook](../docs/dev-to-prod-promotion.md).
+
+### 1.3 Kubernetes monitoring, performance and reliability
+
+![Application and Kubernetes monitoring architecture](../docs/images/kubernetes-monitoring.png)
+
+The monitoring architecture extends the application-level Prometheus, Grafana and Pushgateway setup from the Data Engineering phase with Kubernetes workload metrics, load testing and service-level objectives.
+
+#### Metrics collection and visualization
+
+Prometheus scrapes its targets every 15 seconds:
+
+| Source | Collection mechanism | Metrics |
+| --- | --- | --- |
+| FastAPI backend | Prometheus metrics endpoint | Job-search requests and failures, handler duration and active database connections |
+| Airflow-orchestrated ETL | ETL pushes metrics to Pushgateway; Prometheus scrapes Pushgateway | ETL execution metrics and freshness |
+| kube-state-metrics | Namespace-scoped exporter | Pod status and container restarts |
+| kubelet / cAdvisor | HTTPS via the Kubernetes API server node proxy | Container CPU usage and memory working set |
+
+Prometheus uses its service account and environment-specific RBAC permissions to access cAdvisor. The kube-state-metrics exporter is restricted to reading Pod state in its own application namespace.
+
+Grafana queries Prometheus and presents the ETL, **Performance & Kubernetes**, and **SLOs & Alerts** dashboards. The performance dashboard correlates request throughput, search errors, latency percentiles and database connections with container resource consumption and restarts.
+
+#### Grafana — Performance & Kubernetes dashboard
+
+![Grafana Performance & Kubernetes dashboard: search latency, database connections, container resource consumption and monitoring health](../docs/images/grafana-performance.png)
+
+The [Performance & Kubernetes dashboard](kubernetes/base/config/performance-dashboard.json) brings application performance and infrastructure metrics together.
+
+##### Search requests and errors
+
+The **Job search requests** panel displays the rate of successful and failed search requests per second, making changes in traffic during load tests visible. The **Search error rate** panel shows the percentage of monitored searches that fail. These two panels are part of the full dashboard but are not included in the screenshot above.
+
+##### Search latency and database connections
+
+- **Job search latency (p50 / p95 / p99):** displays the median search latency and the 95th and 99th percentiles. Prometheus estimates these percentiles from histogram buckets over a rolling five-minute window, so they are approximations rather than exact measurements of individual requests. In the illustrated interval, the displayed latency estimates remain mostly below 250 ms.
+- **Active database connections:** displays the number of active database connections observed by the application instrumentation.
+
+##### Kubernetes resource consumption
+
+- **Container CPU usage (cores):** displays CPU consumption per container, including temporary increases when workloads start or become active. A value of 1 represents the equivalent of one CPU core.
+- **Container memory working set:** displays the working-set memory of each container, allowing resource-intensive workloads, including PostgreSQL and Elasticsearch, to be assessed individually. The screenshot illustrates how memory consumption differs between containers and changes over time.
+
+##### Kubernetes health
+
+- **Pod container restarts (current pods):** displays restart counts for containers in currently existing Pods, helping identify potentially unstable workloads. No restarts are visible in the illustrated interval. Counts may decrease when old Pods are replaced.
+- **Monitoring targets up:** indicates whether Prometheus can successfully scrape FastAPI, kubelet/cAdvisor and kube-state-metrics. A value of 1 indicates a successful scrape; all three targets show this value during the displayed monitoring interval. This confirms metrics collection, not end-to-end application availability.
+
+#### Load testing with k6
+
+[k6](performance/k6/job-search.js) runs on the operator workstation rather than on the application VM, so the load generator does not compete directly with the workloads for CPU and memory. It sends HTTP GET requests to `/api/jobs` through a private SSH tunnel. Nginx forwards those requests to FastAPI.
+
+The smoke profile executes five requests with one virtual user. The ramp profile gradually increases concurrency through 1, 5, 10 and 20 virtual users before ramping down. Requests are read-only and responses are checked for HTTP success and the expected JSON structure.
+
+Client-side throughput, errors and round-trip latency can be compared with the backend and container metrics in Grafana over the same time interval. These observations inform the initial reliability objectives.
+
+#### Service-level objectives and alerting
+
+The service-level indicators are based on the instrumented FastAPI job-search handler. Both objectives use a rolling 24-hour window:
+
+| Objective | Target |
+| --- | --- |
+| Search availability | At least 99% of monitored searches succeed |
+| Search latency | At least 95% of timed handler calls complete within 250 ms |
+
+Prometheus evaluates the [recording and alerting rules](kubernetes/base/config/alerts.yml) every minute. A critical SLO breach requires at least 100 searches during the preceding 24 hours and a sustained threshold violation for 10 minutes. Short-window warnings detect increased errors or degrading latency before the 24-hour objectives are breached. Separate alerts detect missing or unavailable monitoring targets; the ETL freshness alert is retained.
+
+Firing alerts are forwarded to Alertmanager for grouping, deduplication and inspection. External notification receivers are not configured.
+
+The objectives are provisional, not contractual SLAs. Handler-level availability excludes failures before the handler executes and failures elsewhere in the user-facing system. Handler latency excludes network, SSH forwarding and reverse-proxy overhead, whereas k6 measures the complete HTTP round trip. In the absence of requests, the search SLI does not represent confirmed availability.
+
+#### Grafana — SLOs & Alerts dashboard
+
+![Grafana SLOs & Alerts dashboard: 24-hour objectives, recent failures and monitoring targets](../docs/images/grafana-slo.png)
+
+The [SLOs & Alerts dashboard](kubernetes/base/config/slo-dashboard.json) visualizes the recorded service-level indicators (SLIs), their objectives and the health of the monitoring pipeline.
+
+##### Overview
+
+- **Search success (24h):** percentage of monitored search requests that succeed over the preceding 24 hours.
+- **Searches ≤250 ms (24h):** percentage of timed search-handler calls that complete within the 250 ms latency target over the preceding 24 hours.
+- **Search requests (24h):** total number of monitored search requests over the preceding 24 hours, providing context for the percentage-based indicators.
+- **Firing alerts:** number of monitoring alerts currently in the firing state.
+
+##### Service-level objectives
+
+- **Availability SLI vs 99% objective:** compares the observed 24-hour search success ratio with the 99% availability objective.
+- **Fast-search SLI vs 95% objective:** compares the observed 24-hour fraction of handler calls completing within 250 ms with the 95% latency objective. Unlike the percentile estimates in the performance dashboard, this indicator is calculated directly from the cumulative histogram bucket for 250 ms.
+
+##### Failures and infrastructure
+
+- **Recent search failures (15m):** displays the percentage of failed monitored searches over a rolling 15-minute window, making short-term deterioration visible.
+- **Monitoring targets up:** displays scrape availability for the backend, cAdvisor and kube-state-metrics.
+
+The screenshot captures a period with limited monitoring data: the request counter displays zero, the availability indicator has no displayed value, and no alerts are firing. Although the latency indicator displays 100%, this snapshot alone does not demonstrate that either SLO has been met under a representative workload. A sufficient volume of measured requests and a healthy monitoring pipeline are needed to interpret the indicators reliably.
+
+**Operations:** [Performance testing](#performance-testing) · [Monitoring and alert verification](#monitoring-and-alert-verification).
+
+### 1.4 Disaster recovery
+
+![Backup and recovery workflows](../docs/images/disaster-recovery.png)
+
+Disaster recovery addresses the loss of the Ubuntu VM and its local Kubernetes storage. Infrastructure is recreated from Terraform and Ansible, while application data and deployment metadata are recovered from an encrypted off-VM backup.
+
+#### Backup
+
+The [backup script](scripts/create_backup.sh) runs on the local workstation and accepts the source VM ID and namespace:
 
 ```bash
-export TF_VAR_node_name="YOUR_PROXMOX_NODE"
-export TF_VAR_network_bridge="YOUR_VNET"
-export TF_VAR_vm_ipv4_cidr="10.50.0.20/24"
-export TF_VAR_vm_gateway="10.50.0.1"
-export TF_VAR_cloud_image_file_id="local:import/YOUR_IMAGE.qcow2"
-./deployment/scripts/deploy.sh 103 27
+bash deployment/scripts/create_backup.sh 103 prod
 ```
 
-You can also edit the version-controlled defaults in `variables.tf` for this
-learning project. Terraform accepts `terraform.tfvars` if you deliberately
-choose to use one, but it is **optional**.
+Both development and production can be backed up independently. The backup procedure consists of the following stages:
 
-Each VM has its own workspace state, saved locally in
-`deployment/terraform/terraform.tfstate.d/` (Git-ignored). No generated
-per-VM variable files are needed. A repeat invocation checks that an existing
-VM's ID and IP match the requested values, rather than silently changing
-its identity. Destruction selects the named workspace and verifies its state.
-The scripts still ask for confirmation.
+1. **Connect and verify.** Resolve the target from its Terraform workspace and connect via the Proxmox SSH jump host. Verify PostgreSQL readiness and read access to the expected persistent storage.
+2. **Enter maintenance mode.** After operator confirmation, disable automatic Argo CD synchronization and scale Airflow and Grafana down to zero. This prevents changes to their SQLite database files during copying and prevents Argo CD self-healing from restarting the workloads. Verify that no independent ETL Kubernetes Jobs are active. PostgreSQL remains running because `pg_dump` produces a transactionally consistent database snapshot.
+3. **Record deployment metadata.** Query Kubernetes and Argo CD to record the deployed application and Airflow image references, the GitOps branch and commit SHA, and synchronization information in `backup-metadata.txt`. This associates the captured state with its application release and deployment configuration.
+4. **Back up application data.** Stream the PostgreSQL custom-format dump, the namespace's Kubernetes Secret and the compressed Airflow, ETL and Grafana volume archives over SSH to the workstation. The volume data is read from the validated k3s local-path backing directories. Each stream is encrypted with `age` before being written to disk.
+5. **Exit maintenance mode.** Restore the previous replica counts of Airflow and Grafana and the original Argo CD synchronization settings. Restoration of these settings is also attempted on ordinary errors or interrupts; verify the workload state if maintenance is interrupted unexpectedly.
+6. **Verify the backup.** Check SHA-256 checksums, decrypt the archives to verify readability, inspect the PostgreSQL dump structure (and its table of contents when `pg_restore` is available), and validate the tar/gzip archives. Save the verification results in a text report.
 
-**Existing VMs managed in Terraform's `default` workspace are not
-automatically migrated.** Do not recreate an already existing Proxmox VM ID
-in a new workspace.
+| State | Backup strategy |
+| --- | --- |
+| PostgreSQL database | Online logical dump with `pg_dump -Fc` |
+| Application credentials | Encrypted Kubernetes Secret |
+| Airflow state | Compressed PVC contents, including SQLite metadata |
+| ETL data | Compressed PVC contents |
+| Grafana data | Compressed PVC contents |
+| Elasticsearch index | Not copied; rebuilt from PostgreSQL |
+| Prometheus history | Not backed up; monitoring resumes with new metrics |
+| Deployment configuration | Recorded Git revision and image tags |
 
-After Terraform, `deploy.sh` waits for SSH/Cloud-Init and configures k3s
-with Ansible. Choose `dev` (the default) to deploy the dev application
-and register its Argo CD Application against the selected feature branch.
-Choose `prod` to install Argo CD **without dev**, deploy only the approved
-`production` Git revision, and register the production Application. The
-production path refuses to provision a VM while the approved production
-branch lacks the new `deployment/` manifest layout. Merge into `main`
-and promote a tested release first, using the existing approval workflow.
-Use `--infra-only` to stop after k3s. The initial Airflow ETL trigger
-remains a separate command.
+The backup is stored outside the original VM. The age decryption identity, Terraform state and infrastructure access credentials must be protected and retained independently of the backup archives. Backup verification checks artifact integrity and readability; a successful restore is needed to validate recoverability.
 
-## Deployment overview
+#### Recovery
 
-- **One-time Proxmox preparation:** download the Ubuntu Cloud Image, verify the NAT VNet, create the API token, and grant it the shared storage and VNet permissions (Section 2). These actions require authorized Proxmox administration.
-- **Before creating or recreating a VM:** verify and, if necessary, grant that specific VM ID's `/vms/VM_ID` ACL. On this host, destroying a VM has removed its VM-specific ACL; the shared storage/VNet permissions remain (Section 2).
-- **VM + k3s deployment:** from the local machine, verify the defaults in `deployment/terraform/variables.tf`, trust the Proxmox CA, and run `./deployment/scripts/deploy.sh VM_ID LAST_IP_OCTET` (Section 3). The script plans/applies Terraform **only after confirmation**, waits for SSH and Cloud-Init, then invokes Ansible to install/configure k3s and verify the node. The restricted `jumpuser` SSH account must already be configured on Proxmox (Section 2).
-- **After deployment:** use the optional SSH alias for interactive access (Section 4), or rerun the Ansible playbook manually for troubleshooting (Section 5). **With `--infra-only`, the application is not deployed.** To bootstrap it later, run [`deployment/scripts/setup_vm.sh`](kubernetes/README.md#quick-start-setup_vmsh-recommended-for-a-fresh-vm) to clone the repository, configure Elasticsearch, deploy the application and bootstrap Argo CD, then run [`deployment/scripts/init_airflow.sh`](kubernetes/README.md#quick-start-init_airflowsh) to trigger the first ETL.
+The [recovery script](scripts/restore_backup.sh) is initiated from the workstation with a new VM ID, private IP address suffix and the production environment:
 
-This guide assumes a Proxmox host is already available; it does not install Proxmox itself. Follow the prerequisites and procedures below before deploying. Never assume the example VM ID, private IP, subnet, VNet or permissions are available on another host. Keep the Terraform state for repeat runs.
+```bash
+bash deployment/scripts/restore_backup.sh 104 29 prod
+```
 
-## Configuration names
+Unlike the backup procedure, automated recovery is deliberately restricted to restoring a production backup onto a different, empty recovery VM. The latest completed production backup is selected by default; an older backup directory can be specified explicitly.
 
-The commands below use these names; replace their values with those for your environment:
+1. **Provision a fresh VM.** Use the Terraform, cloud-init and Ansible deployment sequence in infrastructure-only mode. k3s and the namespaces are created, but the application is not deployed.
+2. **Verify the recovery target.** Compare VM identity, hostname and network configuration recorded in Terraform state with the host reached over SSH. Verify that the production namespace is empty and refuse to overwrite the original production VM. Explicit operator confirmations protect the provisioning and restoration steps.
+3. **Select and validate the backup.** Verify checksums and read the recorded GitOps commit SHA and release image tags.
+4. **Restore application data.** Create fresh PVCs, decrypt and restore the application Secret, and extract the Airflow, ETL and Grafana archives into their corresponding volumes. Start PostgreSQL separately, restore the database with `pg_restore` and verify that the recovered jobs table can be queried.
+5. **Recreate the application.** Render Kubernetes manifests from the exact recorded Git commit rather than the latest branch revision, and use the recorded release image tags. Keep Airflow and Alertmanager disabled and the ETL CronJob suspended to prevent scheduled jobs and alert activity during recovery validation.
+6. **Rebuild Elasticsearch.** Reconstruct the search index from restored PostgreSQL data; the Elasticsearch PVC is not required in the backup.
+7. **Verify the recovered environment.** Check the database records, Kubernetes resources and PVCs, Elasticsearch and readiness of the backend, frontend, Nginx, Grafana and other required workloads. Verify that Airflow and Alertmanager remain disabled and scheduled ETL tasks remain suspended.
 
-- `PROXMOX_HOST`: public hostname or IP of the Proxmox host.
-- `VM_ID`: a free Proxmox VM ID (100 or greater).
-- `VM_IP`: assigned *private* IPv4 address of the Ubuntu VM, **without CIDR**.
-- `SDN_ZONE`: identifier of the Proxmox Simple zone.
-- `SDN_VNET`: identifier of the VNet connected to the VM.
-- `VM_USER`: Ubuntu username configured through Cloud-Init.
-- `jumpuser`: restricted local SSH account on the Proxmox host.
+The recovered environment remains in a controlled state until an operator validates it and explicitly resumes normal operation. Restoring the recorded application version reduces the risk of incompatibility with restored database and volume contents.
 
-## Prerequisites
+**Operations:** [Backup and recovery](#backup-and-recovery) · [Disaster recovery runbook](../docs/disaster-recovery.md).
 
-- A running Proxmox VE host, its web interface, and **root access to the Proxmox Linux shell** (run `id -u` in the Proxmox shell; the result must be `0`).
-- HTTPS access to the Proxmox API (TCP 8006) and SSH access to the host (TCP 22) from the local machine (check with `nc -vz PROXMOX_HOST 8006` and `nc -vz PROXMOX_HOST 22`).
-- A Proxmox datastore supporting **Import** files and VM disks (check `cat /etc/pve/storage.cfg`; the selected datastore's `content` entry must include `import` and `images`).
-- An available private subnet (check existing ranges with `ip -4 route` and `cat /etc/pve/sdn/subnets.cfg` on Proxmox; choose a non-overlapping private subnet).
-- Permission to configure a **Simple SDN zone** (requires Proxmox administrator privileges, available through the root shell; view existing zones with `pvesh get /cluster/sdn/zones`).
-- Permission to configure a **VNet and Source NAT (SNAT)** (same administrator access; view existing VNets with `pvesh get /cluster/sdn/vnets`).
-- The Proxmox host must have internet access so that VMs can reach the internet through NAT (check from Proxmox with `curl -I --max-time 10 https://cloud-images.ubuntu.com`).
-- Installed on the **local machine**: **Terraform**, **Ansible**, **OpenSSH** and **curl** (check with `terraform version`, `ansible --version`, `ssh -V` and `curl --version`).
+## 2. Deployment and operations
 
-## 1. Prepare an SSH key on the local machine
+The commands below are the operator-facing entry points. Section 1 describes the work performed inside the scripts; there is no need to run Terraform, cloud-init, Ansible or Kubernetes bootstrap commands separately during a normal deployment.
 
-Create the key-pair (`id_ed25519`/`id_ed25519.pub`) on the local machine:
+Unless otherwise indicated, run commands from the repository root on the **local workstation** (Linux or WSL2), not on the Proxmox host or the Ubuntu VM. Example VM IDs and IP addresses must be replaced with authorized, available values.
+
+### Prerequisites and one-time Proxmox preparation
+
+The deployment assumes an existing Proxmox VE host. The following prerequisites are **not** created by the deployment scripts.
+
+- Workstation: Git, Bash, Terraform, Ansible, OpenSSH, curl and Python 3; k6 for load testing and age, gzip and coreutils for disaster recovery.
+- Proxmox: authorized administrator access for initial setup, HTTPS API access on TCP 8006, SSH on TCP 22, internet access, and a datastore supporting both VM disks and imported images.
+- VM: enough available CPU, RAM and disk. Defaults are Ubuntu 24.04, 4 vCPUs, 16 GiB RAM and 30 GiB disk; see [Terraform variables](terraform/variables.tf). Avoid running both complete environments and concurrent ETL workloads on a small VM without verifying capacity.
+
+#### Prepare the cloud image and private network
+
+In the Proxmox web UI, enable **Import** content on the datastore and download the [Ubuntu Noble cloud image](https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img) under the node's storage → Import. The default identifier is `local:import/job-market-noble-server-cloudimg-amd64.qcow2`. Verify the downloaded image against its published checksum.
+
+In **Datacenter → SDN**, create a Simple zone, add a VNet and a non-overlapping IPv4 /24 subnet with a gateway, enable SNAT and apply the configuration. The project defaults use VNet `nat0`, subnet `10.10.10.0/24` and gateway `10.10.10.1`. Reuse existing resources if already configured. The VNet, not the zone ID, is passed to Terraform.
+
+Override defaults for another host using Terraform environment variables, for example:
+
+```bash
+export PROXMOX_HOST=YOUR_PROXMOX_HOST
+export TF_VAR_node_name=YOUR_NODE
+export TF_VAR_network_bridge=YOUR_VNET
+export TF_VAR_vm_ipv4_cidr=10.50.0.20/24
+export TF_VAR_vm_gateway=10.50.0.1
+export TF_VAR_cloud_image_file_id=local:import/YOUR_IMAGE.qcow2
+```
+
+No manually created `terraform.tfvars` or per-VM inventory is required.
+
+#### Configure API authentication and permissions
+
+Create a privilege-separated token in **Datacenter → Permissions → API Tokens** and store its secret securely. The deployment script prompts for the full token (`owner@realm!token=secret`) unless `PROXMOX_VE_API_TOKEN` is set. The API token is separate from SSH authentication.
+
+Both the token and its owner need effective permissions. The following example is for the project's existing storage/VNet; substitute authorized paths and account names. Run these commands on the **Proxmox host as an administrator**, creating the custom role only if absent:
+
+```bash
+TOKEN_OWNER='root1@pve'
+TOKEN_ID='root1@pve!terraform'
+pveum role add TerraformVMStorage --privs "Datastore.AllocateSpace Datastore.Audit"
+pveum acl modify /storage/local --roles TerraformVMStorage --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
+pveum acl modify /sdn/zones/studnat/nat0 --roles PVESDNUser --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
+```
+
+Before **each VM creation or recreation**, check the VM-specific ACL. Deleting a VM may remove this permission even though storage and VNet permissions remain.
+
+```bash
+# Proxmox host, with an approved example VM ID
+VM_ID=103
+pveum user token permissions root1@pve terraform --path "/vms/$VM_ID"
+# Only if the required VM.Allocate and VM.Config.* privileges are missing:
+pveum acl modify "/vms/$VM_ID" --roles PVEVMAdmin --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
+pveum user token permissions root1@pve terraform --path "/vms/$VM_ID"
+```
+
+Do not grant cluster-wide VM administration merely to provision a single VM. HTTP 401 indicates an authentication problem; HTTP 403 usually indicates insufficient effective privileges.
+
+#### Prepare SSH access and TLS trust
+
+Generate a workstation key if none exists:
 
 ```bash
 test -f ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 ```
 
-## 2. Prepare Proxmox
-
-### Download the Ubuntu Cloud Image
-
-In the Proxmox web interface, open **Datacenter → Storage** and ensure the selected datastore allows **Import** content.
-
-Then open **Datacenter → your node → local → Import → Download from URL**:
-
-- URL: `https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img`
-- Filename: `job-market-noble-server-cloudimg-amd64.qcow2` (must match the default `cloud_image_file_id`)
-
-On the Proxmox **host** shell, confirm that the image is available:
-
-```bash
-pvesm list local --content import
-```
-
-Ensure the image's identifier matches the `cloud_image_file_id` default in `deployment/terraform/variables.tf`, or override it using `TF_VAR_cloud_image_file_id`. If the image is **already present**, reuse it instead of downloading again. `qemu-img info` can confirm the QCOW2 format but does not by itself guarantee a complete download; verify the source/checksum when preparing a new image. **Image download happens manually through the Proxmox web interface, not through Terraform.**
-
-### Configure a private network with NAT
-
-Configure the network in the Proxmox web interface before creating the VM:
-
-1. Go to **Datacenter → SDN → Zones → Add → Simple**. Create a Simple zone, assigning it an ID (`SDN_ZONE`) and selecting the node that will run the VM.
-2. Go to **Datacenter → SDN → VNets → Add**. Create a VNet (`SDN_VNET`) and assign it to that Simple zone.
-3. Select the VNet, open **Subnets**, and add an IPv4 subnet with the chosen CIDR range and gateway address. **Enable SNAT** on the subnet.
-4. Go to **Datacenter → SDN** and click **Apply** to activate the configuration.
-
-For example, a subnet of `10.50.0.0/24` with gateway `10.50.0.1` can serve a VM at `10.50.0.10/24`. Use an address range that does not overlap existing networks. Do not assign the gateway address to the VM.
-
-**SNAT** lets the VM reach the internet through the Proxmox host's outgoing connection. The VM stays on a private IP; inbound access from the local machine uses the SSH jump account configured below.
-
-The defaults in `deployment/terraform/variables.tf` must match the SDN settings,
-or you can override them with Terraform environment variables:
-
-```bash
-export TF_VAR_network_bridge="SDN_VNET"
-export TF_VAR_vm_ipv4_cidr="10.50.0.20/24"
-export TF_VAR_vm_gateway="10.50.0.1"
-```
-
-The deployment script uses the template address's first three octets and
-replaces the last octet with your CLI argument.
-
-Replace `SDN_VNET` and the example addresses with the actual VNet ID, chosen VM IP/CIDR and subnet gateway. Terraform attaches the VM to **the VNet**, not the zone.
-
-### Create a Proxmox API token and permissions
-
-**Two distinct kinds of permission are needed:** shared infrastructure permissions are configured once, while the permission for the **specific VM ID must be checked before creating or recreating that VM**. These are administrator tasks on the **Proxmox host**, not tasks performed by `deployment/scripts/deploy.sh`.
-
-#### A. One-time setup: API token and shared storage/VNet permissions
-
-In **Datacenter → Permissions → API Tokens**, create a token (for example `terraform` owned by `root1@pve`) with **Privilege Separation** enabled. Save the token secret securely. The token ID `root1@pve!terraform` identifies the token; `deployment/scripts/deploy.sh` prompts for the complete `ID=secret` value. An API token is not an SSH login.
-
-For this bootcamp host, the shared resources and privileges are:
-
-| ACL path | Role/privileges | Purpose |
-| --- | --- | --- |
-| `/storage/local` | Custom role with `Datastore.AllocateSpace` and `Datastore.Audit` | Allocate and inspect VM disks |
-| `/sdn/zones/studnat/nat0` | `PVESDNUser` (including `SDN.Use`) | Attach VM network interfaces to `nat0` |
-
-The actual SDN zone is **`studnat`**, not `private`; verify it with `pvesh get /cluster/sdn/vnets`. The `network_bridge` variable in `variables.tf` is the VNet ID `nat0`, not its zone name.
-
-On the **Proxmox root shell**, with permission to administer this shared host, run the following when setting up a new environment. Create `TerraformVMStorage` only if it does not already exist (`pveum role list`):
-
-```bash
-TOKEN_OWNER='root1@pve'
-TOKEN_ID='root1@pve!terraform'
-DATASTORE='local'
-SDN_ZONE='studnat'
-SDN_VNET='nat0'
-
-pveum role add TerraformVMStorage --privs "Datastore.AllocateSpace Datastore.Audit"
-
-pveum acl modify "/storage/$DATASTORE" \
-    --roles TerraformVMStorage --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
-pveum acl modify "/sdn/zones/$SDN_ZONE/$SDN_VNET" \
-    --roles PVESDNUser --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
-```
-
-Both the **owner** and the **privilege-separated token** must have the required privileges; Proxmox uses their effective intersection. Check these permissions (they normally survive VM deletion):
-
-```bash
-pveum user token permissions root1@pve terraform --path /storage/local
-pveum user token permissions root1@pve terraform --path /sdn/zones/studnat/nat0
-```
-
-Expect `Datastore.AllocateSpace` and `SDN.Use`, respectively.
-
-#### B. Before each new VM creation or recreation: VM-specific permission
-
-**Recreating a VM:** Verify its VM-specific API permissions before provisioning. After the new guest starts, its SSH host key may also differ from the previous installation; follow the **SSH host-key security** instructions in Section 3 to verify and update the trusted key. These are separate checks, regardless of whether the previous VM was removed through Proxmox or Terraform.
-
-Unlike the shared ACLs, `/vms/VM_ID` permissions apply to **one VM ID**. Removing a VM may also remove its ACL. Consequently, **check and reassign the VM-specific permissions before each VM creation or recreation**; missing permissions can cause an HTTP 403 response.
-
-Before deploying a new or previously destroyed VM, check the token's effective permission on the intended VM ID. **Replace `VM_ID` with the intended ID** (for example, `100`). On the **Proxmox root shell**:
-
-```bash
-pveum user token permissions root1@pve terraform \
-    --path /vms/VM_ID
-```
-
-If the output does not include `VM.Allocate`, restore permissions for this VM ID **only**:
-
-```bash
-pveum acl modify /vms/VM_ID \
-    --roles PVEVMAdmin \
-    --users root1@pve \
-    --tokens 'root1@pve!terraform'
-```
-
-Run the first command again to verify `VM.Allocate` (and the `VM.Config.*` privileges). Use only an approved, unused VM ID; the example configuration uses **100**. Do **not** give the token cluster-wide VM administration permissions.
-
-The essential distinction:
-
-- **One-time host setup:** create the token and configure permissions for shared storage and VNet (Section A).
-- **Per-VM provisioning/reprovisioning:** check `/vms/VM_ID` and grant `PVEVMAdmin` there when missing (Section B). Recheck after `deployment/scripts/destroy.sh`, because VM deletion can remove this ACL.
-
-If `VM.Allocate` is still absent, check the underlying owner permissions with `pveum user permissions root1@pve --path /vms/VM_ID` (substitute the ID). **HTTP 401** indicates an authentication issue (invalid token/secret), while **HTTP 403** generally indicates insufficient authorization.
-
-##### Verify a new or recreated VM's SSH host key and reconnect
-
-A newly created or rebuilt Ubuntu VM normally has a **different SSH host
-key**, even if its IP address has been used before. The first SSH attempt may
-show `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!`. This is a security
-check, not evidence that Terraform failed. **Stop any SSH retry loop with
-Ctrl+C**; the VM already exists and does not need to be recreated.
-
-The recommended approach is to verify the ED25519 fingerprint **inside the
-guest**, through VM's trusted Proxmox web console (**VM → Console**):
-
-```bash
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-Compare its complete `SHA256:...` value with the fingerprint SSH reports on
-your workstation. If they differ, investigate; do not disable host-key
-checking or blindly accept a new key.
-
-**Proxmox-host cross-check when guest console login is unavailable:** Our
-Terraform Cloud-Init configuration supplies the guest's SSH public key but
-does not set a login password, so an interactive Proxmox guest console may
-display a login prompt that you cannot use. From the **Proxmox host shell as
-root**, replace the example VM ID/IP with the intended guest:
-
-```bash
-VM_ID=101
-VM_IP=10.10.10.21
-
-qm config "$VM_ID" | grep '^net0:'
-ip neigh show "$VM_IP"
-ssh-keyscan -T 5 -t ed25519 "$VM_IP" 2>/dev/null | ssh-keygen -lf -
-```
-
-Check that the neighbor MAC address (when resolved) agrees with the MAC on
-the VM's `net0` configuration. If no neighbor entry appears, a short ping
-from the Proxmox host may populate it; a stale or incomplete neighbor entry
-is **not** proof of identity. Compare the fingerprint returned by
-`ssh-keyscan` with the one the local SSH client reported. **This is a
-practical lab cross-check from the trusted hypervisor network, not
-cryptographic proof:** `ssh-keyscan` itself does not authenticate the
-server and might see the same impersonator as the workstation. For stronger
-assurance, obtain the fingerprint inside the guest via a trusted console or
-other independently authenticated channel.
-
-**Only after establishing that the new host key belongs to the intended
-VM**, remove the outdated entry on the **local workstation** as the same
-user who runs `deployment/scripts/deploy.sh`, and reconnect:
-
-```bash
-VM_IP=10.10.10.21
-PROXMOX_HOST=195.154.103.231
-
-ssh-keygen -f "$HOME/.ssh/known_hosts" -R "$VM_IP"
-ssh -J "jumpuser@$PROXMOX_HOST" "group3@$VM_IP"
-```
-
-Substitute your actual VM IP, Proxmox host and Cloud-Init username. For a
-`root@` workstation shell, `$HOME/.ssh/known_hosts` is
-`/root/.ssh/known_hosts`. Accept the SSH key only after checking the
-displayed fingerprint against the previously verified one. In this setup,
-`group3` logs in using the SSH key installed by Cloud-Init, **not a
-password**. Never remove the old entry simply to silence a warning.
-
-When SSH works, exit the guest session and rerun `./deploy.sh` from the
-**same Terraform working directory/state** (with `EXPECTED_VM_ID` set to
-the intended VM ID when it is not 100). Terraform should report no VM
-changes, then continue with Cloud-Init and Ansible. Inspect the plan before
-confirming. If the jump account instead reports
-`channel 0: open failed: administratively prohibited`, check its
-`permitopen` restrictions in the next section; that is a separate issue.
-
-`No route to host` or `Connection refused` during initial attempts can
-also mean the VM is still booting; persistent failures require network/SSH
-diagnosis.
-
-### Create the SSH jump account
-
-Run on the **Proxmox host** as root:
+On the **Proxmox host**, create the restricted jump account once and prepare its SSH directory:
 
 ```bash
 adduser --disabled-password --gecos "" jumpuser
 install -d -m 700 -o jumpuser -g jumpuser /home/jumpuser/.ssh
-sshd -T | grep -E '^(pubkeyauthentication|allowtcpforwarding)'
 ```
 
-Confirm that SSH public-key authentication and TCP forwarding are enabled (using the `sshd -T` command above). The `authorized_keys` file **does not enable these SSH server settings**; it authorizes your local machine's public key for the jump account.
-
-In the **Proxmox Linux shell**, create `/home/jumpuser/.ssh/authorized_keys` containing **one line**:
+Ensure public-key authentication and TCP forwarding are enabled in sshd. Add a single line to `/home/jumpuser/.ssh/authorized_keys`, replacing the placeholder with the complete workstation public key and the intended private IP:
 
 ```text
-restrict,port-forwarding,permitopen="VM_PRIVATE_IP:22",command="/bin/false" ssh-ed25519 AAAA... comment
+restrict,port-forwarding,permitopen="10.10.10.25:22",command="/bin/false" ssh-ed25519 AAAA... comment
 ```
 
-Replace `VM_PRIVATE_IP` with the assigned private IP of the VM. Replace **`ssh-ed25519 AAAA... comment` entirely** with the complete output of `cat ~/.ssh/id_ed25519.pub` from your **local Linux machine** (Step 1). The restrictions and public key must be on the **same line**, separated by a single space.
+For multiple approved VMs, add one `permitopen="IP:22"` restriction per VM on the same line; remove obsolete permissions when a VM is retired. Set ownership to `jumpuser:jumpuser` and permissions to `600`. The jump account must not have root privileges or unrestricted shell access.
 
-Create/edit the file and set the correct ownership and permissions on **Proxmox**:
+From the trusted Proxmox console, obtain the host fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` and copy the full `/etc/pve/pve-root-ca.pem` certificate to `~/.config/proxmox/pve-root-ca.pem` on the workstation. Compare the fingerprint with the first SSH connection before accepting it. Verify the guest's SSH host key as well; never disable host-key or TLS verification.
+
+### Deploying development and production
 
 ```bash
-nano /home/jumpuser/.ssh/authorized_keys
-chown jumpuser:jumpuser /home/jumpuser/.ssh/authorized_keys
-chmod 600 /home/jumpuser/.ssh/authorized_keys
+# Development
+./deployment/scripts/deploy.sh 103 25 dev
+
+# Production (requires an approved production branch)
+./deployment/scripts/deploy.sh 104 26 prod
+
+# Infrastructure and k3s only
+./deployment/scripts/deploy.sh 105 27 --infra-only
 ```
 
-This key allows SSH forwarding to the VM's port 22 without granting root
-privileges on Proxmox.
+| Argument | Meaning |
+| --- | --- |
+| VM ID | Available, authorized Proxmox VM identifier |
+| IP suffix | Last IPv4 octet within the configured /24 subnet |
+| Environment | `dev` (default) or `prod` |
+| `--infra-only` | Skip application and Argo CD bootstrap |
 
-**Multiple VMs, for example a temporary disaster-recovery guest:** if the
-same workstation key must access two approved guests, add a separate
-`permitopen` option for each exact IP/port **on the same authorized-key
-line**:
+Review the Terraform plan and type the requested confirmation (`apply 103` for VM 103). Each VM has its own local Terraform workspace; keep its state and do not reuse an existing VM ID in another workspace. The script deploys the current Git branch for development; run from `main` for ordinary dev delivery. Production uses the separately approved `production` branch regardless of the workstation checkout.
 
-```text
-restrict,port-forwarding,permitopen="10.10.10.20:22",permitopen="10.10.10.21:22",command="/bin/false" ssh-ed25519 AAAA... comment
-```
+If provisioning succeeds but a later stage fails, correct the problem and rerun the same command with the same workspace, VM ID and IP.
 
-Keep the original `ssh-ed25519 AAAA... comment` public key in place; do not
-replace it with the literal placeholder. This permits forwarding only to
-those two guests, not arbitrary ports. No sshd restart is required after
-editing `authorized_keys`. Remove the second `permitopen` when the
-temporary guest is destroyed.
-
-From the **trusted Proxmox web console**, run:
+For an infrastructure-only VM, the separate application bootstrap is available **on the Ubuntu VM**. From a checked-out copy of the repository, as the regular Ubuntu user:
 
 ```bash
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+bash deployment/scripts/setup_vm.sh dev
 ```
 
-Keep the displayed `SHA256:...` fingerprint available for comparison (for example, in a temporary text file).
+Use the approved production deployment path for prod; do not apply the production overlay directly from `main`. See [production promotion](#production-promotion).
 
-From your **local Linux machine**, initiate the first SSH connection to Proxmox (replace `PROXMOX_HOST` with its hostname or IP address):
+### Accessing the application
 
-```bash
-ssh jumpuser@PROXMOX_HOST
-```
-
-SSH will show an authenticity warning and an **ED25519 key fingerprint**, followed by `Are you sure you want to continue connecting (yes/no/[fingerprint])?`. Compare the complete `SHA256:...` value with the fingerprint from the Proxmox web console. **Only if they match**, type `yes`. SSH stores the accepted host key in `~/.ssh/known_hosts`; the jump account may then close the interactive session because it is restricted to forwarding.
-
-This verifies the **server's identity**. It is distinct from your personal SSH key used for login.
-
-### Copy the Proxmox CA certificate
-
-From the **Proxmox host's trusted web console**, display:
-
-```bash
-cat /etc/pve/pve-root-ca.pem
-```
-
-Copy the full PEM certificate (including its BEGIN/END lines) to a local file on the local machine, for example `~/.config/proxmox/pve-root-ca.pem`:
-
-```bash
-mkdir -p ~/.config/proxmox
-nano ~/.config/proxmox/pve-root-ca.pem
-```
-
-This establishes TLS trust for Terraform's API connection. Verify the certificate through the trusted Proxmox console; do not disable TLS verification.
-
-## 3. Configure and run Terraform with `deployment/scripts/deploy.sh`
-
-On your **local workstation**, verify that the one-time Proxmox prerequisites
-are ready: an approved free VM ID, preconfigured NAT VNet and gateway, imported
-Ubuntu Cloud Image, access token with VM-specific permissions, matching SSH
-key and trusted CA certificate (Sections 1–2).
-
-The default values are version-controlled in
-`deployment/terraform/variables.tf`. No example file or
-manually created `terraform.tfvars` is needed. Override shared defaults
-through `TF_VAR_...` environment variables when necessary.
-
-```bash
-./deployment/scripts/deploy.sh 103 27 dev
-# or, once a compatible approved production revision exists:
-./deployment/scripts/deploy.sh 104 28 prod
-```
-
-The script creates or selects workspace `vm-103`, uses the configured
-`/24` subnet to derive the guest IP, and runs Terraform with explicit
-`-var` values for `create_vm`, `vm_id`, `vm_name` and `vm_ipv4_cidr`.
-It refuses deletion/replacement actions in the saved plan and asks you to
-type `apply 103` before applying. It uses the same workspace on reruns.
-
-Then the script waits for SSH and Cloud-Init, invokes Ansible to install
-k3s, and bootstraps the application and Argo CD. If you only need k3s,
-pass `--infra-only`.
-
-The Proxmox endpoint defaults to the project's training host; set
-`PROXMOX_HOST` to use another one. To use a different jump account, set
-`JUMP_USER`. Terraform credentials are read from
-`PROXMOX_VE_API_TOKEN` or requested interactively. Never commit tokens,
-private keys or Terraform state.
-
-**SSH host-key security:** verify the host-key fingerprints reported by
-SSH against the trusted Proxmox and guest consoles. If you recreate a VM
-at the same IP, verify its new host key before removing the old known-hosts
-entry. The script does not disable host-key checking.
-
-**If SSH, Cloud-Init or Ansible fails after Terraform succeeds**, the VM
-remains managed by its workspace. Fix the issue and rerun the same command.
-A Cloud-Init exit code of 2 is reported as a recoverable error; fatal errors
-stop the provisioning process.
-
-`terraform fmt` can format the configuration. Do not set
-`create_vm=false` as a manual way to "skip deployment": it may plan
-destruction of an existing VM. Use the dedicated destroy script instead.
-
-### Destroy a Terraform-managed VM with `deployment/scripts/destroy.sh`
-
-```bash
-./deployment/scripts/destroy.sh 103
-```
-
-This selects workspace `vm-103`, ensures that its state manages VM 103
-and verifies its recorded IP. It refuses to destroy an untracked VM or a VM
-whose ID does not match its workspace. You must type `destroy 103`
-before the saved Terraform plan is applied. VM 100 has an additional
-`ALLOW_DESTROY_VM100=true` safeguard.
-
-Other workspaces remain untouched. The emptied workspace is retained for
-later redeployment. VM disks are deleted along with the VM; the imported
-Cloud Image and Proxmox VNet remain available. Deleting a VM may also
-remove the Proxmox ACL for its VM ID, so verify permissions before recreation.
-
-**Recovery:** `deployment/scripts/restore_backup.sh 103` likewise
-selects workspace `vm-103` and checks its Terraform state before
-restoring a verified backup. See the
-[disaster-recovery runbook](../docs/disaster-recovery.md).
-
-## 4. Optional: SSH alias for interactive VM access
-
-`deployment/scripts/deploy.sh` uses SSH with `-J jumpuser@PROXMOX_HOST` directly, so **you do not need to edit `~/.ssh/config` for automated deployment**. To connect interactively using the shorter `ssh k3s-vm` command, edit `~/.ssh/config` on the local machine and replace the host, guest IP and username:
+Configure an SSH alias on the **workstation** in `~/.ssh/config` for the target VM:
 
 ```sshconfig
 Host proxmox-jump
@@ -486,64 +410,175 @@ Host k3s-vm
     IdentitiesOnly yes
 ```
 
-```bash
-chmod 600 ~/.ssh/config
-ssh k3s-vm
-```
-
-The guest login public key was installed by Terraform/Cloud-Init, so
-no manual `ssh-copy-id` to the new guest is needed. For a direct interactive
-connection without an alias, use
-`ssh -J jumpuser@PROXMOX_HOST VM_USER@VM_PRIVATE_IP` (replace the placeholders).
-On first connection or after a guest rebuild, verify the guest's SSH
-host-key fingerprint as detailed in **“Verify a new or recreated VM's SSH
-host key and reconnect”** in Section 2B. If an old host key is stored,
-remove the entry with `ssh-keygen -R VM_PRIVATE_IP` **only after** that
-verification. The guest uses SSH-key login; Cloud-Init does not configure
-a console login password.
-
-While logged into the **Ubuntu VM**, verify its address, route, internet access and DNS:
+Replace placeholders with the actual host, IP and cloud-init username; restrict the config file to mode `600`. Cloud-init already installs the guest login key. Verify the guest host fingerprint on first connection. The alias is optional for provisioning but used by the access script by default.
 
 ```bash
-ip -br addr
-ip route
-ping -c 3 VM_GATEWAY_IP    # Replace with the subnet gateway from step 2
-ping -c 3 1.1.1.1
-getent hosts ubuntu.com
-sudo apt update
+./deployment/scripts/open_access_to_vm.sh dev start
+./deployment/scripts/open_access_to_vm.sh dev status
+./deployment/scripts/open_access_to_vm.sh dev stop
 ```
 
-The VM should show its configured private IP, a default route via the subnet gateway, and successful outbound network and DNS access. Terraform passes the IP, gateway and DNS settings through **Cloud-Init**, so **do not create a second Netplan configuration manually**.
+Use `prod` for production. The script starts a private background SSH tunnel, discovers the service IPs and prints URLs and available credentials. It does not deploy or restart workloads. To select a different VM, set `JOB_MARKET_VM_SSH_HOST` to its SSH alias; stop the old tunnel before switching targets.
 
-Exit the guest session to return to the local Linux shell.
+All URLs are bound to the workstation's loopback interface:
 
-## 5. k3s with Ansible (run automatically by `deployment/scripts/deploy.sh`)
+| Service | Dev | Prod |
+| --- | --- | --- |
+| Dash | http://127.0.0.1:8088/ | http://127.0.0.1:28088/ |
+| FastAPI Swagger | http://127.0.0.1:8088/api/docs | http://127.0.0.1:28088/api/docs |
+| Airflow | http://127.0.0.1:18080/ | http://127.0.0.1:28080/ |
+| Grafana | http://127.0.0.1:13000/ | http://127.0.0.1:23000/ |
+| Prometheus | http://127.0.0.1:19090/ | http://127.0.0.1:29090/ |
+| Alertmanager | http://127.0.0.1:19093/ | http://127.0.0.1:29093/ |
+| Elasticsearch | http://127.0.0.1:19200/ | http://127.0.0.1:29200/ |
+| Pushgateway | http://127.0.0.1:19091/ | http://127.0.0.1:29091/ |
+| Argo CD (HTTPS) | https://127.0.0.1:18443/ | https://127.0.0.1:28443/ |
 
-`deployment/scripts/deploy.sh` now runs the existing `deployment/ansible/install-k3s.yml` playbook after SSH and Cloud-Init are ready. It creates a temporary inventory from Terraform outputs, runs an Ansible ping, installs/configures k3s, then verifies the node and namespaces. No separate inventory file is needed for the automatic deployment.
+Keep terminal output private because it may contain generated passwords. Change the initial Argo CD admin password and remove its initial-password Secret after rotation. Keep the Argo CD UI behind the tunnel; its bundled TLS certificate is self-signed.
 
-For **manual troubleshooting or replaying the playbook**, first configure the optional `k3s-vm` SSH alias in Section 4. Then, from the **repository root** on the local machine:
+### Initializing Airflow and ETL
+
+After application bootstrap, on the **Ubuntu VM**, from the repository checkout:
 
 ```bash
-cd deployment/ansible
-cat > inventory.ini <<'EOF'
-[k3s_servers]
-k3s-vm ansible_connection=ssh ansible_python_interpreter=/usr/bin/python3
-EOF
-
-ansible -i inventory.ini k3s_servers -m ping
-ansible-playbook -i inventory.ini install-k3s.yml
+bash deployment/scripts/init_airflow.sh dev
+bash deployment/scripts/check_airflow_state.sh dev
 ```
 
-The Ubuntu Cloud-Init account must have working `sudo` privileges for the playbook's `become: true` tasks. The automatic script assumes passwordless sudo; if the account requires a sudo password, the manual command can supply it with `--ask-become-pass`.
+Use `prod` for the production namespace. Initialization enables the Airflow DAG and triggers a run if appropriate; the status command is read-only. Do not repeatedly invoke initialization just to check progress. Airflow schedules the daily ETL at 06:00. Avoid overlapping independent manual ETL Jobs with Airflow, since they modify the same data and index.
 
-The playbook installs and enables k3s, waits for a Ready node, and applies the `dev` and `prod` namespace manifest. Re-run the same playbook to verify that it makes no unnecessary changes.
+### Production promotion
 
-Verify the installation:
+Before the first release, configure the GitHub `production` environment with required reviewers, appropriate branch protection and the workflow's necessary write permissions. A workflow environment declaration alone does not enforce independent review. Ensure the two GHCR packages are pullable by k3s (public or authenticated using a namespace imagePullSecret).
+
+1. Merge the reviewed feature PR to `main`; wait for validation, publication and the dev GitOps update.
+2. Verify dev is Synced/Healthy in Argo CD, the expected release is deployed, and application/ETL smoke checks succeed.
+3. In **GitHub → Actions → Promote tested dev release to production → Run workflow**, select `main`. Supply the full 40-character release SHA (without `sha-`), verification evidence and confirmation `PROMOTE`.
+4. The authorized reviewer approves the production environment deployment. The workflow updates the production branch; Argo CD reconciles it.
+
+For the first production release, provision a prod VM with the deployment script. If bootstrapping prod on an existing suitable dev VM instead, use `bash deployment/argocd/bootstrap-prod.sh` **on the Ubuntu VM** after the approved branch exists. Do not deploy prod directly from main.
+
+See the [production promotion runbook](../docs/dev-to-prod-promotion.md) for repository settings, release verification, rollback and failure handling.
+
+### Performance testing
+
+Install [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/) on the workstation and open the dev tunnel. Verify the health endpoint before testing:
 
 ```bash
-ssh k3s-vm 'sudo k3s kubectl get nodes'
-ssh k3s-vm 'sudo k3s kubectl get namespaces'
+curl -fsS http://127.0.0.1:8088/api/health
+k6 run -e BASE_URL=http://127.0.0.1:8088 -e PROFILE=smoke deployment/performance/k6/job-search.js
+k6 run -e BASE_URL=http://127.0.0.1:8088 -e PROFILE=ramp deployment/performance/k6/job-search.js
 ```
 
-**Result:** `./deploy.sh` provisions or updates the Ubuntu VM using Terraform and configures its single-node k3s cluster with Ansible, provided the Proxmox token, VM-specific ACL, SSH jump account and trusted host keys are prepared.
+Start with smoke, then run ramp while observing the Grafana performance dashboard. Avoid concurrent ETL or load tests on a small VM. The k6 test guardrails allow at most 5% failed HTTP requests and checks; they are not production SLOs.
 
+### Monitoring and alert verification
+
+Open Grafana, Prometheus and Alertmanager through the tunnel. In Prometheus **Status → Targets**, verify the backend, ETL Pushgateway, cAdvisor and kube-state-metrics targets. Use the SLO dashboard and recording rules to compare observed reliability with the objectives. Five smoke requests are insufficient for the percentage-based SLO alert thresholds.
+
+#### Safe live alert test
+
+To verify the Prometheus → Alertmanager path without causing an outage, run on the **Ubuntu VM**, with the dev monitoring stack running:
+
+```bash
+PUSHGATEWAY_IP="$(sudo k3s kubectl -n dev get svc pushgateway -o jsonpath='{.spec.clusterIP}')"
+printf 'job_market_alert_test 1\n' |
+  curl -fsS --data-binary @- "http://$PUSHGATEWAY_IP:9091/metrics/job/slo-alert-test"
+```
+
+After the next evaluations and the one-minute hold, `AlertingPipelineTest` should appear as firing in Prometheus and Alertmanager. **Always remove the test metric**, even if no alert appears:
+
+```bash
+curl -fsS -X DELETE "http://$PUSHGATEWAY_IP:9091/metrics/job/slo-alert-test"
+```
+
+This tests internal routing only; no external receiver is configured. The [synthetic SLO tests](kubernetes/tests/slo-alerts.test.yml) cover the alert conditions independently of a live cluster.
+
+### Security scanning
+
+The Trivy workflow runs on pull requests, before publication on main, weekly and on manual request. Use **GitHub → Actions → Trivy security scanning** to run it or inspect the source and container scan results. Review the SARIF artifacts and any exceptions in [trivy-airflow-exceptions.yaml](security/trivy-airflow-exceptions.yaml). Exceptions are specific to the blocking Airflow image scan, expire on 2026-12-19, and require verification of the installed package version; reassess them before expiration. HIGH and unfixed findings still require review. Do not commit credentials or disable the blocking gate to bypass a finding.
+
+### Backup and recovery
+
+Install age, OpenSSH, gzip, coreutils and Python 3 on the workstation. Create the encryption identity once, if not already present:
+
+```bash
+umask 077
+mkdir -p "$HOME/.config/job-market-dr"
+age-keygen -o "$HOME/.config/job-market-dr/identity.txt"
+```
+
+Keep a separately protected copy of the identity and Terraform state; losing the age private key makes the backup unreadable. The default backup destination is `$HOME/job-market-off-vm-backups`. Use `DR_IDENTITY` and `DR_BACKUP_ROOT` to override these paths.
+
+```bash
+# Back up the production namespace on VM 103
+bash deployment/scripts/create_backup.sh 103 prod
+
+# Restore the latest verified production backup to a different VM
+bash deployment/scripts/restore_backup.sh 104 29 prod
+```
+
+The backup can also target `dev`. Approve the maintenance interruption when prompted, confirm that no ETL is active, and review the verification report after completion. For recovery, ensure the new VM ID and IP are available, its ACL and SSH jump permissions are prepared, and follow the explicit provisioning/restore confirmations. The recovery script must never overwrite the source production VM. Use a different example recovery ID if VM 104 already exists.
+
+After recovery, validate the restored data and application before explicitly resuming Airflow or Alertmanager; follow the [disaster recovery runbook](../docs/disaster-recovery.md) for alternate backup selection, manual recovery, resuming services, rollback and verification failures. Copy verified encrypted backups to a separate protected failure domain. Local PVCs are not backups.
+
+### Destroying a VM
+
+**Destructive operation:** verify the VM identity, retain a usable backup if needed, and confirm the Terraform plan.
+
+```bash
+./deployment/scripts/destroy.sh 103
+```
+
+Type the requested confirmation (`destroy 103`). VM 100 additionally requires `ALLOW_DESTROY_VM100=true`. The VM and its local data are removed; the imported cloud image and shared VNet remain. Recheck the per-VM ACL before reusing its ID. Do not use `create_vm=false` as a shortcut to skip application deployment.
+
+### Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Terraform returns 401 / 403 | Token authentication; effective owner/token permissions on datastore, VNet and specific VM ID |
+| Guest SSH fails | VM boot, private IP, NAT VNet, jump account's exact `permitopen` and trusted host keys |
+| Deployment interrupted after VM creation | Fix the failing prerequisite and rerun the original deployment with the same workspace |
+| Tunnel cannot connect | Correct SSH alias, existing local port conflicts, Service IP reachability; stop/restart the tunnel |
+| Argo CD OutOfSync / unhealthy | Check tracked branch, approved image tags, rollout status and PVC pruning confirmations; do not manually apply managed resources |
+| Monitoring target missing | Prometheus Status → Targets; inspect exporter/backend readiness and scrape configuration |
+| Searches fail or slow down | Inspect backend logs, PostgreSQL and Elasticsearch; correlate latency with container CPU/memory |
+| SLO ratio absent | Generate valid searches and check raw counter/histogram samples; low request volume suppresses percentage-based alerts |
+| Alertmanager empty | Check firing rules and use the [safe alert test](#safe-live-alert-test); external notifications are not configured |
+
+Useful read-only checks on the **Ubuntu VM** (replace `dev` with `prod` if appropriate):
+
+```bash
+sudo k3s kubectl get nodes
+sudo k3s kubectl -n argocd get applications
+sudo k3s kubectl -n dev get pods,svc,pvc,ingress
+sudo k3s kubectl -n dev logs deployment/backend --tail=200
+df -h /
+```
+
+#### Verify a new or recreated VM's SSH host key
+
+If SSH reports a changed host key, stop and verify the new fingerprint through the trusted guest console using `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Only after independently establishing its identity, remove the old workstation entry with `ssh-keygen -R VM_PRIVATE_IP` and reconnect. Cloud-init uses key login and does not set a console password.
+
+When the guest console is unavailable, an administrator on the trusted Proxmox host can cross-check the configured VM network MAC with the neighbor entry and obtain the fingerprint:
+
+```bash
+qm config "$VM_ID" | grep '^net0:'
+ip neigh show "$VM_IP"
+ssh-keyscan -T 5 -t ed25519 "$VM_IP" 2>/dev/null | ssh-keygen -lf -
+```
+
+Set `VM_ID` and `VM_IP` to the intended guest first. This is a practical lab cross-check, not cryptographic proof of identity; `ssh-keyscan` does not authenticate a host. Never accept a mismatched fingerprint or disable verification. Use an independently authenticated channel when available.
+
+## 3. Limitations and future improvements
+
+| Area | Current implementation and potential improvement |
+| --- | --- |
+| High availability | A single-node k3s cluster with local storage cannot tolerate node loss. Multiple nodes and distributed storage would provide a basis for high availability. |
+| Backup automation | Backups are initiated manually and stored off the VM on the workstation. Scheduled backups, retention management and a separate storage destination, such as Amazon S3, would improve resilience. |
+| Database recovery | Logical PostgreSQL dumps provide recovery to the captured snapshot, not point-in-time recovery. Physical base backups and continuous WAL archiving could support recovery to a selected point in time. |
+| Monitoring history | Historical Prometheus metrics are not restored. Persistent metrics backups or external time-series storage could preserve them. |
+| Release reproducibility | Git SHA-based image tags identify source revisions but can be overwritten, and rebuilding a commit may resolve different dependencies. Pinning image digests would identify the exact image bytes. Verifying Argo CD synchronization before backup would further strengthen version consistency. |
+| Reliability measurement | SLOs measure the FastAPI handler rather than end-to-end availability. Synthetic monitoring and broader, sustained k6 scenarios would provide a more representative user-facing measurement. |
+| Alert notifications | Alertmanager receives alerts internally but does not send external notifications. Email or Slack receivers with securely managed credentials could support unattended operations. |
+| Production hardening | The example Ingress uses HTTP, Elasticsearch security is disabled for its private Service, and Airflow uses standalone mode with SQLite. The environment is not intended for public exposure without authentication, TLS, network restrictions and additional service hardening. |
