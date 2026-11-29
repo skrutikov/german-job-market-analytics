@@ -30,6 +30,12 @@ The data pipeline retrieves advertisements from the Bundesagentur für Arbeit, s
 
 FastAPI provides the application API, which is consumed by the Dash frontend. Nginx is the browser-facing application gateway: `/` is proxied to Dash and `/api/` to FastAPI, so the backend and frontend containers do not publish their ports directly to the host. The recurring ETL workflow is orchestrated by Airflow. Prometheus collects application and ETL metrics, which are visualised in Grafana.
 
+### Docker Compose deployment
+
+![Docker Compose deployment architecture](docs/images/docker-deployment.png)
+
+The diagram shows the container topology, internal service ports, Nginx request routing, Airflow's scheduled ETL workflow, and the flow of metrics between the application and the monitoring services. For the Kubernetes-based deployment, see the [deployment guide](deployment/README.md).
+
 ## Technology Stack
 
 | Area | Technology |
@@ -77,11 +83,11 @@ FastAPI provides the application API, which is consumed by the Dash frontend. Ng
 
 ## Infrastructure deployment
 
-See [Proxmox infrastructure deployment](deployment/README.md) for Terraform provisioning, Ansible configuration, SSH access and Kubernetes cluster verification. See [Kubernetes application deployment](deployment/kubernetes/README.md) for deploying the application and monitoring services on k3s. See [Argo CD GitOps](deployment/argocd/README.md) for synchronizing deployed Kubernetes resources from Git. See [Performance monitoring and k6](deployment/performance/README.md) for load tests, request latency and Kubernetes resource monitoring. See [SLOs and alerting](deployment/slo/README.md) for reliability objectives, Prometheus alerts, a Grafana SLO dashboard and a safe alert test. See [Trivy security scanning](deployment/security/README.md) for automated source, configuration and container vulnerability scans. See [Dev-to-production GitOps promotion](docs/dev-to-prod-promotion.md) for immutable image releases, automatic dev deployment, required production approval, and the production Git branch. See [Disaster recovery](docs/disaster-recovery.md) for encrypted off-VM PostgreSQL/Secret/PVC backups, staged recovery on a replacement VM, restore testing, and GitOps image rollback.
+See the [deployment guide](deployment/README.md) for architecture, automated Proxmox/k3s provisioning, GitOps, monitoring, security and operations. For advanced procedures, see [Dev-to-production promotion](docs/dev-to-prod-promotion.md) and [Disaster recovery](docs/disaster-recovery.md).
 
-On a freshly provisioned Ubuntu k3s VM, use [`deployment/scripts/setup_vm.sh`](deployment/kubernetes/README.md#quick-start-setup_vmsh-recommended-for-a-fresh-vm) to install the application and Argo CD in one step; then run [`deployment/scripts/init_airflow.sh`](deployment/kubernetes/README.md#quick-start-init_airflowsh) to enable and trigger the first ETL. These two scripts run **on the Ubuntu VM**, not the local machine or Proxmox host.
+For an infrastructure-only Ubuntu k3s VM, see [application bootstrap](deployment/README.md#deploying-development-and-production) and [Airflow initialization](deployment/README.md#initializing-airflow-and-etl). Ordinary deployments bootstrap the application automatically.
 
-After the application is deployed on the Kubernetes VM, run `./deployment/scripts/kubernetes_start.sh dev` **from the local machine** to open the browser access tunnels in the background and display service URLs and login credentials. Stop with `./deployment/scripts/kubernetes_stop.sh dev`. See the [Kubernetes access instructions](deployment/kubernetes/README.md#4-access-from-the-local-machine-one-background-ssh-tunnel).
+After deployment, run `./deployment/scripts/open_access_to_vm.sh dev start` from the workstation to open private browser access. Stop it with `./deployment/scripts/open_access_to_vm.sh dev stop`. See [application access](deployment/README.md#accessing-the-application).
 
 ## Usage
 

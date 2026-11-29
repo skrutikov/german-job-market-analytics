@@ -54,7 +54,7 @@ groups:
         annotations:
           summary: "24h job-search availability below 99%"
           description: "More than 1% of monitored job-list searches failed over 24h (at least 100 requests). Check backend logs, PostgreSQL and Elasticsearch."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
       - alert: JobSearchLatencySLOBreach
         expr: |
           (job_market:search_latency_under_250ms:ratio24h < 0.95)
@@ -66,7 +66,7 @@ groups:
         annotations:
           summary: "Fewer than 95% of searches finish within 250 ms"
           description: "The 24h server-side latency SLO is breached (at least 100 requests). Check query timings, Elasticsearch and CPU/memory."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
       - alert: JobSearchErrorRateHigh
         expr: |
           (job_market:search_error:ratio15m > 0.05)
@@ -78,7 +78,7 @@ groups:
         annotations:
           summary: "Search failure ratio above 5% in 15 minutes"
           description: "At least 20 monitored searches in the past 15 minutes; investigate backend exceptions and dependency availability."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
       - alert: JobSearchLatencyDegrading
         expr: |
           (job_market:search_latency_under_250ms:ratio15m < 0.90)
@@ -90,7 +90,7 @@ groups:
         annotations:
           summary: "More than 10% of recent searches exceed 250 ms"
           description: "At least 20 monitored searches in the past 15 minutes; review Prometheus latency charts and database/search load."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
 
   - name: monitoring_health
     interval: 1m
@@ -106,7 +106,7 @@ groups:
         annotations:
           summary: "Alerting pipeline test is active"
           description: "A disposable Pushgateway metric was set to 1. Delete its Pushgateway group to clear this test alert."
-          runbook: "slo/README.md#safe-live-alert-test"
+          runbook: "deployment/README.md#safe-live-alert-test"
       - alert: BackendMetricsUnavailable
         expr: up{job="job-market-backend"} == 0
         for: 3m
@@ -116,7 +116,7 @@ groups:
         annotations:
           summary: "Prometheus cannot scrape the job-market backend"
           description: "The backend scrape target is down for at least 3 minutes. Check Pod readiness, Service endpoints and /metrics/."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
       - alert: BackendMetricsTargetMissing
         expr: absent(up{job="job-market-backend"})
         for: 5m
@@ -126,7 +126,7 @@ groups:
         annotations:
           summary: "Prometheus has no job-market backend scrape target"
           description: "The backend scrape target has disappeared; check Prometheus configuration and service discovery."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
       - alert: KubernetesMetricsUnavailable
         expr: up{job=~"kubernetes-cadvisor|kube-state-metrics"} == 0
         for: 5m
@@ -136,5 +136,5 @@ groups:
         annotations:
           summary: "Kubernetes monitoring target cannot be scraped"
           description: "Prometheus has been unable to scrape {{ $labels.job }} for at least 5 minutes. Check exporter Pods, RBAC and network access."
-          runbook: "slo/README.md#troubleshooting"
+          runbook: "deployment/README.md#troubleshooting"
 
