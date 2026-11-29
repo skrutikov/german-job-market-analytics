@@ -4,7 +4,7 @@
 
 This guide explains how to provision an Ubuntu virtual machine on Proxmox VE using **Terraform** and configure a single-node **k3s** cluster using **Ansible**.
 
-![Infrastructure deployment architecture](../docs/images/infrastructure.png)
+![Infrastructure deployment architecture](../docs/images/proxmox-deployment.png)
 
 Run Terraform and Ansible from the **local machine**, using a Linux-compatible command-line environment with this repository checked out. The Proxmox host acts as an SSH jump server, and the Ubuntu VM is the Ansible target.
 
