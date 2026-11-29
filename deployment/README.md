@@ -328,7 +328,7 @@ Before **each VM creation or recreation**, check the VM-specific ACL. Deleting a
 VM_ID=103
 pveum user token permissions root1@pve terraform --path "/vms/$VM_ID"
 # Only if the required VM.Allocate and VM.Config.* privileges are missing:
-pveum acl modify "/vms/$VM_ID" --roles PVEVMAdmin --users "$TOKEN_OWNER" --tokens "$TOKEN_ID"
+pveum acl modify "/vms/$VM_ID" --roles PVEVMAdmin --users root1@pve --tokens 'root1@pve!terraform'
 pveum user token permissions root1@pve terraform --path "/vms/$VM_ID"
 ```
 
@@ -356,6 +356,14 @@ restrict,port-forwarding,permitopen="10.10.10.25:22",command="/bin/false" ssh-ed
 ```
 
 For multiple approved VMs, add one `permitopen="IP:22"` restriction per VM on the same line; remove obsolete permissions when a VM is retired. Set ownership to `jumpuser:jumpuser` and permissions to `600`. The jump account must not have root privileges or unrestricted shell access.
+
+To inspect the current forwarding permissions before deploying or recreating a VM, run on the **Proxmox host as an administrator**:
+
+```bash
+cat /home/jumpuser/.ssh/authorized_keys
+```
+
+Check that the intended guest IP and port 22 appear in a `permitopen` restriction for the workstation's public key. An ACL permitting VM creation does not automatically grant SSH forwarding to that VM.
 
 From the trusted Proxmox console, obtain the host fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` and copy the full `/etc/pve/pve-root-ca.pem` certificate to `~/.config/proxmox/pve-root-ca.pem` on the workstation. Compare the fingerprint with the first SSH connection before accepting it. Verify the guest's SSH host key as well; never disable host-key or TLS verification.
 
@@ -419,6 +427,19 @@ Replace placeholders with the actual host, IP and cloud-init username; restrict 
 ```
 
 Use `prod` for production. The script starts a private background SSH tunnel, discovers the service IPs and prints URLs and available credentials. It does not deploy or restart workloads. To select a different VM, set `JOB_MARKET_VM_SSH_HOST` to its SSH alias; stop the old tunnel before switching targets.
+
+#### Access without an SSH alias
+
+For temporary VMs or multiple deployments, the target SSH user, private IP, jump host and identity file can also be supplied directly. Run on the **workstation**, substituting the actual target values:
+
+```bash
+JOB_MARKET_VM_SSH_HOST=group3@10.10.10.26 \
+JOB_MARKET_SSH_JUMP=jumpuser@195.154.103.231 \
+JOB_MARKET_SSH_KEY="$HOME/.ssh/id_ed25519" \
+./deployment/scripts/open_access_to_vm.sh prod
+```
+
+The action defaults to `start`. The same overrides can be used with `status` and `stop`. Choose `dev` or `prod` according to the namespace actually deployed on the selected VM; specifying `prod` does not install or switch the application to production. Stop the previous tunnel before reusing the environment's local ports for another VM.
 
 All URLs are bound to the workstation's loopback interface:
 
@@ -546,6 +567,22 @@ Type the requested confirmation (`destroy 103`). VM 100 additionally requires `A
 | SLO ratio absent | Generate valid searches and check raw counter/histogram samples; low request volume suppresses percentage-based alerts |
 | Alertmanager empty | Check firing rules and use the [safe alert test](#safe-live-alert-test); external notifications are not configured |
 
+#### Inspect Terraform workspaces
+
+From the repository root on the **workstation**:
+
+```bash
+# Initialize only if the Terraform directory is not already initialized
+terraform -chdir=deployment/terraform init
+
+# List the locally available workspaces
+terraform -chdir=deployment/terraform workspace list
+```
+
+Initialization is already handled by the deployment script; it is not an extra deployment step. A workspace such as `vm-106` identifies the Terraform state associated with VM 106. The asterisk in the workspace list marks the currently selected workspace; the list is not a live inventory of VMs on Proxmox.
+
+#### Inspect Kubernetes and Argo CD
+
 Useful read-only checks on the **Ubuntu VM** (replace `dev` with `prod` if appropriate):
 
 ```bash
@@ -556,9 +593,44 @@ sudo k3s kubectl -n dev logs deployment/backend --tail=200
 df -h /
 ```
 
+The same checks can be run directly from the **workstation** through the Proxmox jump host, without opening an interactive guest session. Set the destination to the intended development VM (for example, VM 106 at `10.10.10.26` after deploying it with `./deployment/scripts/deploy.sh 106 26 dev`):
+
+```bash
+VM_SSH=group3@10.10.10.26
+JUMP_SSH=jumpuser@195.154.103.231
+
+# Inspect running Pods and their readiness
+ssh -J "$JUMP_SSH" "$VM_SSH" \
+  "sudo k3s kubectl -n dev get pods"
+
+# Inspect Argo CD synchronization and health
+ssh -J "$JUMP_SSH" "$VM_SSH" \
+  "sudo k3s kubectl -n argocd get application job-market-dev"
+
+# Inspect the image references configured in the backend and Airflow Deployments
+ssh -J "$JUMP_SSH" "$VM_SSH" \
+  "sudo k3s kubectl -n dev get deployment backend airflow -o jsonpath='{range .items[*]}{.metadata.name}={.spec.template.spec.containers[0].image}{\"\\n\"}{end}'"
+
+# Verify that both Deployments have completed their rollouts
+ssh -J "$JUMP_SSH" "$VM_SSH" \
+  "sudo k3s kubectl -n dev rollout status deployment/backend && sudo k3s kubectl -n dev rollout status deployment/airflow"
+```
+
+Change `VM_SSH` to the actual target (for example, `group3@10.10.10.27` for another development VM). For production, select its VM, namespace `prod` and Application `job-market-prod`. The image references identify the desired release in the Deployment specifications; successful rollouts and ready Pods provide additional evidence that the release is running. This is especially useful before approving production promotion. See also the [promotion runbook](../docs/dev-to-prod-promotion.md).
+
 #### Verify a new or recreated VM's SSH host key
 
 If SSH reports a changed host key, stop and verify the new fingerprint through the trusted guest console using `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Only after independently establishing its identity, remove the old workstation entry with `ssh-keygen -R VM_PRIVATE_IP` and reconnect. Cloud-init uses key login and does not set a console password.
+
+For example, after recreating a VM at the same private IP, run the following on the **workstation**, but only after independently verifying the new guest fingerprint:
+
+```bash
+ssh-keygen -R 10.10.10.26
+ssh -o StrictHostKeyChecking=ask \
+  -J jumpuser@195.154.103.231 group3@10.10.10.26 true
+```
+
+Compare the fingerprint displayed by SSH with the verified one before confirming. The command `true` is a minimal connectivity test that exits immediately without changing the VM. The alternative `StrictHostKeyChecking=accept-new` automatically accepts an unknown key and rejects changed known keys; after removing a known-host entry it would treat the replacement as unknown, so it must not substitute for independent identity verification. Once connectivity is restored, rerun the original deployment if it stopped at the SSH stage.
 
 When the guest console is unavailable, an administrator on the trusted Proxmox host can cross-check the configured VM network MAC with the neighbor entry and obtain the fingerprint:
 
