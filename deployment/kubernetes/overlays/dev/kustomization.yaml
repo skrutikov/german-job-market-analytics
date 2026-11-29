@@ -16,6 +16,6 @@ images:
   # CI advances dev to the newly published, security-scanned immutable release.
   # Production uses a separate, approval-controlled Git branch.
   - name: ghcr.io/skrutikov/german-job-market-analytics
-    newTag: sha-a4478b0df9873bd541ab24ecea568db8c2b84013
+    newTag: sha-92fc5f7a801c099a56d8cb87aadd5271a73f1c56
   - name: ghcr.io/skrutikov/german-job-market-analytics-airflow
-    newTag: sha-a4478b0df9873bd541ab24ecea568db8c2b84013
+    newTag: sha-92fc5f7a801c099a56d8cb87aadd5271a73f1c56
