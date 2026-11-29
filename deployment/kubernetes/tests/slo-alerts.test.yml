@@ -51,7 +51,7 @@ tests:
             exp_annotations:
               summary: "24h job-search availability below 99%"
               description: "More than 1% of monitored job-list searches failed over 24h (at least 100 requests). Check backend logs, PostgreSQL and Elasticsearch."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
       - eval_time: 30m
         alertname: JobSearchErrorRateHigh
         exp_alerts:
@@ -59,7 +59,7 @@ tests:
             exp_annotations:
               summary: "Search failure ratio above 5% in 15 minutes"
               description: "At least 20 monitored searches in the past 15 minutes; investigate backend exceptions and dependency availability."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
 
   - name: sustained slow searches breach latency objective
     interval: 1m
@@ -82,7 +82,7 @@ tests:
             exp_annotations:
               summary: "Fewer than 95% of searches finish within 250 ms"
               description: "The 24h server-side latency SLO is breached (at least 100 requests). Check query timings, Elasticsearch and CPU/memory."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
       - eval_time: 30m
         alertname: JobSearchLatencyDegrading
         exp_alerts:
@@ -90,7 +90,7 @@ tests:
             exp_annotations:
               summary: "More than 10% of recent searches exceed 250 ms"
               description: "At least 20 monitored searches in the past 15 minutes; review Prometheus latency charts and database/search load."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
 
   - name: low-traffic failures must not trigger percentage-based alerts
     interval: 1m
@@ -132,7 +132,7 @@ tests:
             exp_annotations:
               summary: "Prometheus cannot scrape the job-market backend"
               description: "The backend scrape target is down for at least 3 minutes. Check Pod readiness, Service endpoints and /metrics/."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
       - eval_time: 10m
         alertname: BackendMetricsTargetMissing
         exp_alerts: []
@@ -147,7 +147,7 @@ tests:
             exp_annotations:
               summary: "Prometheus has no job-market backend scrape target"
               description: "The backend scrape target has disappeared; check Prometheus configuration and service discovery."
-              runbook: "slo/README.md#troubleshooting"
+              runbook: "deployment/README.md#troubleshooting"
 
   - name: disposable Pushgateway signal exercises alert routing
     interval: 1m
@@ -162,4 +162,4 @@ tests:
             exp_annotations:
               summary: "Alerting pipeline test is active"
               description: "A disposable Pushgateway metric was set to 1. Delete its Pushgateway group to clear this test alert."
-              runbook: "slo/README.md#safe-live-alert-test"
+              runbook: "deployment/README.md#safe-live-alert-test"
