@@ -135,6 +135,31 @@ Prometheus uses its service account and environment-specific RBAC permissions to
 
 Grafana queries Prometheus and presents the ETL, **Performance & Kubernetes**, and **SLOs & Alerts** dashboards. The performance dashboard correlates request throughput, search errors, latency percentiles and database connections with container resource consumption and restarts.
 
+### Grafana — Performance & Kubernetes dashboard
+
+![Grafana Performance & Kubernetes dashboard: search latency, database connections, container resource consumption and monitoring health](../docs/images/grafana-performance.png)
+
+The [Performance & Kubernetes dashboard](kubernetes/base/config/performance-dashboard.json) brings application performance and infrastructure metrics together.
+
+#### Search requests and errors
+
+The **Job search requests** panel displays the rate of successful and failed search requests per second, making changes in traffic during load tests visible. The **Search error rate** panel shows the percentage of monitored searches that fail. These two panels are part of the full dashboard but are not included in the screenshot above.
+
+#### Search latency and database connections
+
+- **Job search latency (p50 / p95 / p99):** displays the median search latency and the 95th and 99th percentiles. Prometheus estimates these percentiles from histogram buckets over a rolling five-minute window, so they are approximations rather than exact measurements of individual requests. In the illustrated interval, the displayed latency estimates remain mostly below 250 ms.
+- **Active database connections:** displays the number of active database connections observed by the application instrumentation.
+
+#### Kubernetes resource consumption
+
+- **Container CPU usage (cores):** displays CPU consumption per container, including temporary increases when workloads start or become active. A value of 1 represents the equivalent of one CPU core.
+- **Container memory working set:** displays the working-set memory of each container, allowing resource-intensive workloads, including PostgreSQL and Elasticsearch, to be assessed individually. The screenshot illustrates how memory consumption differs between containers and changes over time.
+
+#### Kubernetes health
+
+- **Pod container restarts (current pods):** displays restart counts for containers in currently existing Pods, helping identify potentially unstable workloads. No restarts are visible in the illustrated interval. Counts may decrease when old Pods are replaced.
+- **Monitoring targets up:** indicates whether Prometheus can successfully scrape FastAPI, kubelet/cAdvisor and kube-state-metrics. A value of 1 indicates a successful scrape; all three targets show this value during the displayed monitoring interval. This confirms metrics collection, not end-to-end application availability.
+
 ### Load testing with k6
 
 [k6](performance/k6/job-search.js) runs on the operator workstation rather than on the application VM, so the load generator does not compete directly with the workloads for CPU and memory. It sends HTTP GET requests to `/api/jobs` through a private SSH tunnel. Nginx forwards those requests to FastAPI.
@@ -157,6 +182,31 @@ Prometheus evaluates the [recording and alerting rules](kubernetes/base/config/a
 Firing alerts are forwarded to Alertmanager for grouping, deduplication and inspection. External notification receivers are not configured.
 
 The objectives are provisional, not contractual SLAs. Handler-level availability excludes failures before the handler executes and failures elsewhere in the user-facing system. Handler latency excludes network, SSH forwarding and reverse-proxy overhead, whereas k6 measures the complete HTTP round trip. In the absence of requests, the search SLI does not represent confirmed availability.
+
+### Grafana — SLOs & Alerts dashboard
+
+![Grafana SLOs & Alerts dashboard: 24-hour objectives, recent failures and monitoring targets](../docs/images/grafana-slo.png)
+
+The [SLOs & Alerts dashboard](kubernetes/base/config/slo-dashboard.json) visualizes the recorded service-level indicators (SLIs), their objectives and the health of the monitoring pipeline.
+
+#### Overview
+
+- **Search success (24h):** percentage of monitored search requests that succeed over the preceding 24 hours.
+- **Searches ≤250 ms (24h):** percentage of timed search-handler calls that complete within the 250 ms latency target over the preceding 24 hours.
+- **Search requests (24h):** total number of monitored search requests over the preceding 24 hours, providing context for the percentage-based indicators.
+- **Firing alerts:** number of monitoring alerts currently in the firing state.
+
+#### Service-level objectives
+
+- **Availability SLI vs 99% objective:** compares the observed 24-hour search success ratio with the 99% availability objective.
+- **Fast-search SLI vs 95% objective:** compares the observed 24-hour fraction of handler calls completing within 250 ms with the 95% latency objective. Unlike the percentile estimates in the performance dashboard, this indicator is calculated directly from the cumulative histogram bucket for 250 ms.
+
+#### Failures and infrastructure
+
+- **Recent search failures (15m):** displays the percentage of failed monitored searches over a rolling 15-minute window, making short-term deterioration visible.
+- **Monitoring targets up:** displays scrape availability for the backend, cAdvisor and kube-state-metrics.
+
+The screenshot captures a period with limited monitoring data: the request counter displays zero, the availability indicator has no displayed value, and no alerts are firing. Although the latency indicator displays 100%, this snapshot alone does not demonstrate that either SLO has been met under a representative workload. A sufficient volume of measured requests and a healthy monitoring pipeline are needed to interpret the indicators reliably.
 
 **Operational guides:** [Performance testing and Kubernetes metrics](performance/README.md) · [SLOs and alerting](slo/README.md)
 
